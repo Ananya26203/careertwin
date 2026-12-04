@@ -12,6 +12,7 @@ vi.mock("./_core/llm", () => ({ invokeLLM: vi.fn(async () => { throw new Error("
 
 import * as db from "./db";
 import { invokeLLM } from "./_core/llm";
+import { resetAIControlsForTests } from "./aiControls";
 import { careerRouter } from "./careerRouter";
 
 const testState: CareerState = {
@@ -59,6 +60,7 @@ function context(userId = 41, ip = "career-router-test") {
 afterEach(() => {
   vi.clearAllMocks();
   vi.unstubAllGlobals();
+  resetAIControlsForTests();
 });
 
 beforeEach(() => {
@@ -121,33 +123,119 @@ describe("careerRouter", () => {
     expect(db.saveCareerStateJson).not.toHaveBeenCalled();
   });
 
-  it("provides contextual fallbacks and caps anonymous AI calls per remote address", async () => {
+  it("provides deterministic anonymous demo fallbacks without paid AI calls", async () => {
     const caller = careerRouter.createCaller(context(0, "mentor-test-ip"));
     const first = await caller.mentor({ state: testState, question: "What should I learn next?" });
-    expect(first.source).toBe("fallback");
+    expect(first).toMatchObject({ source: "fallback", cached: false, retryable: false });
+    expect(first.notice).toContain("no AI call was made");
     expect(first.text).toContain("AI/ML Engineer");
     expect(first.text).toContain("Python");
-    for (let i = 1; i < 7; i += 1) {
-      await caller.analyzeProject({ description: "Built a small Python data report.", technologies: ["Python"] });
-    }
-    expect(await caller.analyzeProject({ description: "Built a small Python data report.", technologies: ["Python"] })).toMatchObject({ skills: ["Python"], source: "fallback" });
-    await expect(caller.mentor({ state: testState, question: "Another question" })).rejects.toMatchObject({ code: "TOO_MANY_REQUESTS" });
-    expect(invokeLLM).toHaveBeenCalledTimes(8);
+    expect(await caller.analyzeProject({ description: "Built a small Python data report.", technologies: ["Python"] }))
+      .toMatchObject({ skills: ["Python"], source: "fallback", retryable: false, cached: false, notice: expect.stringContaining("no AI call") });
+    expect(await caller.simulationAnalysis({ stage: 0, choice: 0 }))
+      .toMatchObject({ source: "fallback", retryable: false, cached: false, notice: expect.stringContaining("no AI call") });
+    expect(await caller.missionFeedback({ answer: "I would inspect missing values, define a label window, and compare recall before choosing a threshold." }))
+      .toMatchObject({ source: "fallback", retryable: false, cached: false, notice: expect.stringContaining("no AI call") });
+    expect(invokeLLM).not.toHaveBeenCalled();
   });
 
-  it('offers bounded, retryable AI feedback for a specific decision and mission answer', async () => {
-    const caller = careerRouter.createCaller(context(0, 'hackathon-feedback-test'));
+  it('keeps explicitly selected demo guidance non-paid even with a valid account session', async () => {
+    const caller = careerRouter.createCaller(context(91));
+    expect(await caller.mentor({ state: testState, question: 'What next?', demo: true }))
+      .toMatchObject({ source: 'fallback', retryable: false, cached: false });
+    expect(await caller.analyzeProject({ description: 'Python report', technologies: ['Python'], demo: true }))
+      .toMatchObject({ source: 'fallback', retryable: false });
+    expect(await caller.simulationAnalysis({ stage: 0, choice: 0, demo: true }))
+      .toMatchObject({ source: 'fallback', retryable: false });
+    expect(await caller.missionFeedback({ answer: 'I inspected missing values and reported a clear limitation.', demo: true }))
+      .toMatchObject({ source: 'fallback', retryable: false });
+    expect(invokeLLM).not.toHaveBeenCalled();
+  });
+
+  it("sends only compact, redacted context and follows bounded mentor history; successful answers are user-scoped cached", async () => {
+    vi.mocked(invokeLLM).mockResolvedValueOnce({
+      choices: [{ message: { role: "assistant", content: "**Next step:** Spend 20 minutes comparing baseline metrics; this fits your study time." } }],
+    } as never);
+    const caller = careerRouter.createCaller(context(41, "mentor-user-ip-one"));
+    const input = {
+      state: testState,
+      question: "What should I learn next?",
+      history: [{ role: "user" as const, text: "I prefer practical work." }, { role: "assistant" as const, text: "Let's focus on your next small step." }],
+    };
+    const first = await caller.mentor(input);
+    const second = await careerRouter.createCaller(context(41, "mentor-user-ip-two")).mentor(input);
+    const otherAccount = await careerRouter.createCaller(context(42, "mentor-user-ip-three")).mentor(input);
+    expect(first).toMatchObject({ source: "ai", cached: false, retryable: false });
+    expect(second).toMatchObject({ source: "ai", cached: true });
+    expect(otherAccount).toMatchObject({ source: "fallback", cached: false, retryable: true });
+    expect(invokeLLM).toHaveBeenCalledTimes(2);
+    const params = vi.mocked(invokeLLM).mock.calls[0][0];
+    const serialized = JSON.stringify(params);
+    expect(serialized).not.toContain("Ananya Ray");
+    expect(serialized).not.toContain("Private College");
+    expect(serialized).not.toContain("Private location");
+    expect(serialized).not.toContain("private-source");
+    expect(serialized).not.toContain("private-opportunity");
+    const contextMessage = params.messages[1];
+    expect(contextMessage.content).toContain('"dailyHours":2');
+    expect(contextMessage.content).toContain("topRelevantGaps");
+    expect(serialized).toContain("I prefer practical work.");
+    expect(params.messages.slice(-2).map(message => message.role)).toEqual(["assistant", "user"]);
+  });
+
+  it("does not cache fallback responses so identical requests can recover on retry", async () => {
+    const caller = careerRouter.createCaller(context(54, "retryable-fallback-ip"));
+    const input = { state: testState, question: "How should I practice statistics?" };
+    const first = await caller.mentor(input);
+    const retry = await caller.mentor(input);
+    expect(first).toMatchObject({ source: "fallback", cached: false, retryable: true });
+    expect(retry).toMatchObject({ source: "fallback", cached: false, retryable: true });
+    expect(invokeLLM).toHaveBeenCalledTimes(2);
+  });
+
+  it("shares canonical simulation feedback only across authenticated requests", async () => {
+    const validAnalysis = {
+      verdict: "mixed",
+      explanation: "Inspecting data quality first can reveal missing values and label issues.",
+      better_approach: "Next define the churn window and build a measured baseline.",
+      skill_impacts: { Analytical: 1, Technical: 1, "Problem Solving": 1, Communication: 0, "Career Knowledge": 0 },
+    };
+    vi.mocked(invokeLLM).mockResolvedValueOnce({
+      choices: [{ message: { role: "assistant", content: JSON.stringify(validAnalysis) } }],
+    } as never);
+    const first = await careerRouter.createCaller(context(301)).simulationAnalysis({ stage: 0, choice: 0 });
+    const second = await careerRouter.createCaller(context(302)).simulationAnalysis({ stage: 0, choice: 0 });
+    const anonymous = await careerRouter.createCaller(context(0)).simulationAnalysis({ stage: 0, choice: 0 });
+    expect(first).toMatchObject({ source: "ai", cached: false });
+    expect(second).toMatchObject({ source: "ai", cached: true });
+    expect(anonymous).toMatchObject({ source: "fallback", cached: false, retryable: false });
+    expect(invokeLLM).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers retryable AI fallback for authenticated decision and mission calls', async () => {
+    const caller = careerRouter.createCaller(context(77, 'hackathon-feedback-test'));
     const decision = await caller.simulationAnalysis({ stage: 0, choice: 0 });
-    expect(decision).toMatchObject({ source: 'fallback', retryable: true, analysis: { verdict: 'mixed' } });
+    expect(decision).toMatchObject({ source: 'fallback', retryable: true, cached: false, analysis: { verdict: 'mixed' } });
     expect(decision.analysis.explanation).toContain('baseline');
     const missionAnswer = 'I would inspect missing values, define the label window, and compare recall before picking a threshold.';
     const feedback = await caller.missionFeedback({ answer: missionAnswer });
-    expect(feedback).toMatchObject({ source: 'fallback', retryable: true });
+    expect(feedback).toMatchObject({ source: 'fallback', retryable: true, cached: false });
     expect(feedback.good).toContain('I would inspect missing values');
     expect(invokeLLM).toHaveBeenCalledTimes(2);
     await expect(caller.simulationAnalysis({ stage: 3, choice: 1 })).rejects.toMatchObject({ code: 'BAD_REQUEST' });
     await expect(caller.missionFeedback({ answer: 'short' })).rejects.toMatchObject({ code: 'BAD_REQUEST' });
     expect(invokeLLM).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses per-account limits across changing proxy IPs and includes retry timing", async () => {
+    const firstIp = careerRouter.createCaller(context(181, "first-proxy-ip"));
+    const secondIp = careerRouter.createCaller(context(181, "second-proxy-ip"));
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      await (attempt % 2 === 0 ? firstIp : secondIp).mentor({ state: testState, question: `Question ${attempt}` });
+    }
+    await expect(secondIp.mentor({ state: testState, question: "One too many" }))
+      .rejects.toMatchObject({ code: "TOO_MANY_REQUESTS", message: expect.stringMatching(/Retry in \d+ seconds/) });
+    expect(invokeLLM).toHaveBeenCalledTimes(12);
   });
 
   it("rejects non-GitHub URLs before making any outbound request", async () => {

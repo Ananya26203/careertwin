@@ -62,8 +62,28 @@ describe("Vercel API and static output contract", () => {
     const response = await fetch(`${origin}/api/trpc/auth.me?batch=1&input=%7B%7D`);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toContain("application/json");
+    expect(response.headers.get("cache-control")).toBe("no-store");
     const body = await response.json();
     expect(body).toEqual([{ result: { data: { json: null } } }]);
+  });
+
+  it("blocks HTTP tRPC mutations without the required browser CSRF header", async () => {
+    const url = `${origin}/api/trpc/auth.logout?batch=1`;
+    const missing = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: '{"0":{"json":null}}' });
+    expect(missing.status).toBe(403);
+    expect(missing.headers.get("cache-control")).toBe("no-store");
+    expect(await missing.json()).toEqual({ error: "CSRF check failed" });
+
+    const wrong = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", "X-CareerTwin-Client": "not-web" }, body: '{"0":{"json":null}}' });
+    expect(wrong.status).toBe(403);
+
+    const accepted = await fetch(`${origin}/api/trpc/auth.login?batch=1`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CareerTwin-Client": "web" },
+      body: '{"0":{"json":{"email":"invalid","password":"short"}}}',
+    });
+    expect(accepted.status).not.toBe(403);
+    expect(accepted.headers.get("cache-control")).toBe("no-store");
   });
 
   it("returns JSON 404 for unknown APIs rather than the SPA or raw server source", async () => {

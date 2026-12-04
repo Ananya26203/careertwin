@@ -22,7 +22,7 @@ function localFallback(answer: string): FeedbackResult {
 }
 
 export default function MissionDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { state, update, activity } = useCareer();
+  const { state, update, activity, mode } = useCareer();
   const mutation = trpc.career.missionFeedback.useMutation();
   const [answer, setAnswer] = useState('');
   const [feedback, setFeedback] = useState<FeedbackResult | null>(null);
@@ -72,7 +72,7 @@ export default function MissionDialog({ open, onClose }: { open: boolean; onClos
       timer = setTimeout(() => resolve(localFallback(submitted)), FEEDBACK_TIMEOUT_MS);
     });
     try {
-      const response = await Promise.race([mutation.mutateAsync({ answer: submitted }), timedFallback]);
+      const response = await Promise.race([mutation.mutateAsync({ answer: submitted, demo: mode === 'demo' }), timedFallback]);
       if (requestToken.current !== token) return;
       saveFeedback(submitted, response, isRetry, id);
     } catch {
@@ -116,7 +116,7 @@ export default function MissionDialog({ open, onClose }: { open: boolean; onClos
       {pending && <div className="mission-feedback-loading" role="status" aria-live="polite"><LoaderCircle size={18}/><span>Reading your reflection and preparing feedback…</span></div>}
       {requestError && <p className="mission-request-error"><AlertCircle size={14}/>{requestError}</p>}
       {feedback && <section className="mission-feedback-result" aria-live="polite">
-        <div className="mission-feedback-source"><Sparkles size={14}/><strong>{feedback.source === 'ai' ? 'AI reflection feedback' : 'On-device fallback feedback'}</strong>{!feedback.retryable && <Pill tone="green">COMPLETE</Pill>}</div>
+        <div className="mission-feedback-source"><Sparkles size={14}/><strong>{feedback.source === 'ai' ? 'AI reflection feedback' : 'Context-based feedback · not live AI'}</strong>{!feedback.retryable && <Pill tone="green">COMPLETE</Pill>}</div>
         <div className="mission-feedback-points"><div><span>What’s working</span><p>{feedback.good}</p></div><div><span>One next step</span><p>{feedback.improvement}</p></div></div>
         <p className="mission-feedback-disclaimer">Feedback responds to your submitted notes; it does not verify the work or certify a skill.</p>
       </section>}

@@ -225,19 +225,14 @@ describe("simulation AI feedback", () => {
     });
   });
 
-  it("returns a retryable local fallback when the request exceeds the deadline", async () => {
-    vi.useFakeTimers();
-    vi.mocked(invokeLLM).mockImplementation(
-      () => new Promise<InvokeResult>(() => undefined)
-    );
+  it("returns retryable fallback when the abortable upstream timeout expires", async () => {
+    vi.mocked(invokeLLM).mockRejectedValueOnce(new Error("LLM request timed out"));
 
-    const pending = analyzeDecision(0, 0);
-    await vi.advanceTimersByTimeAsync(18_000);
-
-    await expect(pending).resolves.toMatchObject({
+    await expect(analyzeDecision(0, 0)).resolves.toMatchObject({
       analysis: getDecisionFallback(0, 0),
       source: "fallback",
       retryable: true,
     });
+    expect(vi.mocked(invokeLLM).mock.calls[0][0]).toMatchObject({ timeoutMs: 16_000, maxRetries: 1 });
   });
 });

@@ -178,7 +178,7 @@ export default function Proof() {
     let detectedSkills = manualSkills;
     let source = 'manual fallback';
     try {
-      const result = await analyzeProject.mutateAsync({ description: projectDraft.description.trim(), technologies });
+      const result = await analyzeProject.mutateAsync({ description: projectDraft.description.trim(), technologies, demo: mode === 'demo' });
       detectedSkills = [...new Set([...result.skills, ...manualSkills])].slice(0, 20);
       source = result.source;
     } catch {

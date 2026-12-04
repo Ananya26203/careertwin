@@ -1,20 +1,25 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useLocation } from 'wouter';
 import { toast } from 'sonner';
 import { useAuth } from '@/_core/hooks/useAuth';
 import { trpc } from '@/lib/trpc';
-import { startLogin } from '@/const';
 import { applyActivity, calculateReadiness, createDemo, createNew } from '@shared/careerEngine';
 import type { Activity, CareerState, Profile, Skill } from '@shared/careerTypes';
 
 const DEMO_KEY = 'careertwin-demo-v1';
 function validState(value: unknown): value is CareerState {
   if (!value || typeof value !== 'object') return false;
-  const s = value as CareerState;
-  return s.version === 1 && typeof s.profile?.name === 'string' && !!s.factors && ['skills', 'projects', 'evidence', 'completed', 'simulationResults', 'history', 'savedOpportunities'].every(key => Array.isArray(s[key as keyof CareerState]));
+  const state = value as CareerState;
+  return state.version === 1 && typeof state.profile?.name === 'string' && !!state.factors && ['skills', 'projects', 'evidence', 'completed', 'simulationResults', 'history', 'savedOpportunities'].every(key => Array.isArray(state[key as keyof CareerState]));
 }
 function readDemo(): CareerState {
   try { const saved: unknown = JSON.parse(localStorage.getItem(DEMO_KEY) || 'null'); if (validState(saved)) return saved; } catch {}
   return createDemo();
+}
+function freshState(name: string): CareerState {
+  const state = createNew({ name, college: '', degree: '', year: '', branch: '', target: '', careers: [], interests: [], dailyHours: 1, learningStyle: 'Hands-on', environment: '', location: '', internship: '' }, []);
+  state.onboardingComplete = false;
+  return state;
 }
 interface LocalBuffer { state: CareerState; pending: boolean }
 function readBuffer(userId: number): LocalBuffer | null {
@@ -26,19 +31,25 @@ function readBuffer(userId: number): LocalBuffer | null {
   return null;
 }
 function writeBuffer(userId: number, state: CareerState, pending: boolean) {
-  try { localStorage.setItem(`careertwin-account-${userId}`, JSON.stringify({ state, pending })); } catch { toast.error('Device storage is unavailable. Cloud saving will still be attempted.'); }
+  try { localStorage.setItem(`careertwin-account-${userId}`, JSON.stringify({ state, pending })); }
+  catch { toast.error('Device storage is unavailable. Cloud saving will still be attempted.'); }
 }
 interface CareerContextValue {
   state: CareerState; mode: 'demo' | 'account'; ready: number; loading: boolean; syncing: boolean; user: ReturnType<typeof useAuth>['user'];
   loadError: boolean; retryLoad: () => void;
-  update: (fn: (state: CareerState) => CareerState) => void; activity: (value: Activity) => void; resetDemo: () => void; enterDemo: () => void;
-  login: () => void; logout: () => Promise<void>; buildTwin: (profile: Profile, skills: Skill[]) => void; saveProfile: (profile: Profile) => void;
+  update: (fn: (state: CareerState) => CareerState) => void; activity: (value: Activity) => void;
+  resetDemo: () => void; enterDemo: () => void; activateAccount: () => void;
+  login: () => void; logout: () => Promise<void>;
+  buildTwin: (profile: Profile, skills: Skill[]) => void; saveProfile: (profile: Profile) => void;
 }
 const CareerContext = createContext<CareerContextValue | null>(null);
 export function CareerProvider({ children }: { children: ReactNode }) {
   const auth = useAuth();
-  const [mode, setMode] = useState<'demo' | 'account'>(() => localStorage.getItem('careertwin-mode') === 'account' ? 'account' : 'demo');
-  const [state, setState] = useState<CareerState>(readDemo);
+  const [, navigate] = useLocation();
+  const [mode, setMode] = useState<'demo' | 'account'>(() => {
+    try { return localStorage.getItem('careertwin-mode') === 'demo' ? 'demo' : 'account'; } catch { return 'account'; }
+  });
+  const [state, setState] = useState<CareerState>(() => mode === 'demo' ? readDemo() : freshState(''));
   const [restored, setRestored] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const loadedUser = useRef<number | null>(null);
@@ -46,20 +57,21 @@ export function CareerProvider({ children }: { children: ReactNode }) {
   const live = useRef({ mode, userId: auth.user?.id, state });
   live.current = { mode, userId: auth.user?.id, state };
   const utils = trpc.useUtils();
-  const queryInput = { viewerId: auth.user?.id || 1 };
-  const load = trpc.career.load.useQuery(queryInput, { enabled: mode === 'account' && !!auth.user, retry: 1, refetchOnWindowFocus: false });
+  const load = trpc.career.load.useQuery({ viewerId: auth.user?.id || 1 }, {
+    enabled: mode === 'account' && !!auth.user,
+    retry: 1,
+    refetchOnWindowFocus: false,
+  });
   const save = trpc.career.save.useMutation();
-  useEffect(() => { localStorage.setItem('careertwin-mode', mode); }, [mode]);
+  useEffect(() => { try { localStorage.setItem('careertwin-mode', mode); } catch {} }, [mode]);
   useEffect(() => {
     if (mode !== 'account' || !auth.user || loadedUser.current === auth.user.id) return;
     if (load.isSuccess && !load.isFetching) {
       const buffer = readBuffer(auth.user.id);
-      let next = buffer?.pending ? buffer.state : load.data;
-      if (!next) {
-        next = createNew({ ...createDemo().profile, name: auth.user.name || '', college: '', careers: [], interests: [] }, []);
-        next.onboardingComplete = false;
-      }
-      setState(next); loadedUser.current = auth.user.id; setRestored(true);
+      const next = (buffer?.pending ? buffer.state : load.data) || freshState(auth.user.name || '');
+      setState(next);
+      loadedUser.current = auth.user.id;
+      setRestored(true);
       if (buffer?.pending) toast.info('Recovered your unsynced device progress. Cloud save will retry.');
     }
   }, [mode, auth.user, load.data, load.isSuccess, load.isFetching]);
@@ -77,13 +89,16 @@ export function CareerProvider({ children }: { children: ReactNode }) {
   };
   useEffect(() => {
     if (mode === 'demo') {
-      try { localStorage.setItem(DEMO_KEY, JSON.stringify(state)); } catch { toast.error('Browser storage is unavailable. Keep this tab open to retain demo progress.'); }
+      try { localStorage.setItem(DEMO_KEY, JSON.stringify(state)); }
+      catch { toast.error('Browser storage is unavailable. Keep this tab open to retain demo progress.'); }
       return;
     }
     if (!restored || !auth.user || loadedUser.current !== auth.user.id) return;
     const userId = auth.user.id;
     writeBuffer(userId, state, true);
-    const timer = setTimeout(() => { void queueSave(state, userId).catch(() => toast.error('Cloud save failed. Changes remain on this device and will retry on your next login.')); }, 700);
+    const timer = setTimeout(() => {
+      void queueSave(state, userId).catch(() => toast.error('Cloud save failed. Changes remain on this device and will retry on your next login.'));
+    }, 700);
     return () => clearTimeout(timer);
   }, [state, mode, restored, auth.user?.id]);
   const update = (fn: (value: CareerState) => CareerState) => setState(fn);
@@ -95,22 +110,50 @@ export function CareerProvider({ children }: { children: ReactNode }) {
     }
     return next;
   });
-  const enterDemo = () => { setMode('demo'); setState(readDemo()); setRestored(false); loadedUser.current = null; };
+  const enterDemo = () => {
+    loadedUser.current = null;
+    setRestored(false);
+    setState(readDemo());
+    setMode('demo');
+  };
+  const activateAccount = () => {
+    loadedUser.current = null;
+    setRestored(false);
+    setState(freshState(auth.user?.name || ''));
+    setMode('account');
+    void utils.career.load.invalidate();
+  };
   const login = () => {
-    if (auth.user) { loadedUser.current = null; setRestored(false); setMode('account'); void utils.career.load.invalidate({ viewerId: auth.user.id }); }
-    else {
-      localStorage.setItem('careertwin-mode', 'account');
-      try { startLogin(); } catch (e) { localStorage.setItem('careertwin-mode', 'demo'); toast.error(e instanceof Error ? e.message : 'Unable to start login'); }
-    }
+    if (auth.user) { activateAccount(); navigate('/'); }
+    else navigate('/auth');
   };
   const logout = async () => {
-    if (auth.user && restored) {
-      try { await queueSave(live.current.state, auth.user.id); }
+    const userId = auth.user?.id;
+    let saved = false;
+    if (userId && restored) {
+      try { await queueSave(live.current.state, userId); saved = true; }
       catch { toast.info('Offline changes remain on this device and can sync when you sign in again.'); }
     }
-    try { await auth.logout(); enterDemo(); toast.success('Signed out of your private workspace.'); }
-    catch { toast.error('Sign-out failed. Please retry.'); }
+    try {
+      await auth.logout();
+      if (userId && saved) { try { localStorage.removeItem(`careertwin-account-${userId}`); } catch {} }
+      loadedUser.current = null;
+      setRestored(false);
+      setState(freshState(''));
+      setMode('account');
+      navigate('/auth');
+      toast.success('Signed out of your private workspace.');
+    } catch { toast.error('Sign-out failed. Please retry.'); }
   };
-  return <CareerContext.Provider value={{ state, mode, ready: calculateReadiness(state), loading: mode === 'account' && (auth.loading || (!!auth.user && (!restored || loadedUser.current !== auth.user.id))), loadError: mode === 'account' && !!auth.user && !restored && load.isError, retryLoad: () => { void load.refetch(); }, syncing, user: auth.user, update, activity, enterDemo, login, logout, resetDemo: () => { setState(createDemo()); toast.success('Demo reset to 67% readiness'); }, buildTwin: (profile, skills) => { setState(createNew(profile, skills)); toast.success('Your CareerTwin is ready. Let’s build the evidence.'); }, saveProfile: profile => { setState(s => ({ ...s, profile })); toast.success('Profile updated'); } }}>{children}</CareerContext.Provider>;
+  return <CareerContext.Provider value={{
+    state, mode, ready: calculateReadiness(state),
+    loading: mode === 'account' && (auth.loading || (!!auth.user && (!restored || loadedUser.current !== auth.user.id))),
+    loadError: mode === 'account' && !!auth.user && loadedUser.current !== auth.user.id && load.isError,
+    retryLoad: () => { void load.refetch(); }, syncing, user: auth.user,
+    update, activity, enterDemo, activateAccount, login, logout,
+    resetDemo: () => { setState(createDemo()); toast.success('Demo reset to 67% readiness'); },
+    buildTwin: (profile, skills) => { setState(createNew(profile, skills)); toast.success('Your CareerTwin is ready. Let’s build the evidence.'); },
+    saveProfile: profile => { setState(value => ({ ...value, profile })); toast.success('Profile updated'); },
+  }}>{children}</CareerContext.Provider>;
 }
 export function useCareer() { const value = useContext(CareerContext); if (!value) throw new Error('CareerProvider missing'); return value; }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { appRouter } from "./routers";
-import { COOKIE_NAME } from "../shared/const";
+import { createAuthRouter } from "./authRouter";
+import { EMAIL_SESSION_COOKIE, EmailAuthService } from "./_core/emailAuth";
 import type { TrpcContext } from "./_core/context";
 
 type CookieCall = {
@@ -8,17 +8,15 @@ type CookieCall = {
   options: Record<string, unknown>;
 };
 
-type AuthenticatedUser = NonNullable<TrpcContext["user"]>;
-
 function createAuthContext(): { ctx: TrpcContext; clearedCookies: CookieCall[] } {
   const clearedCookies: CookieCall[] = [];
 
-  const user: AuthenticatedUser = {
+  const user: NonNullable<TrpcContext["user"]> = {
     id: 1,
-    openId: "sample-user",
+    openId: "email:sample-user",
     email: "sample@example.com",
     name: "Sample User",
-    loginMethod: "manus",
+    loginMethod: "email",
     role: "user",
     createdAt: new Date(),
     updatedAt: new Date(),
@@ -44,15 +42,15 @@ function createAuthContext(): { ctx: TrpcContext; clearedCookies: CookieCall[] }
 describe("auth.logout", () => {
   it("clears the session cookie and reports success", async () => {
     const { ctx, clearedCookies } = createAuthContext();
-    const caller = appRouter.createCaller(ctx);
+    const caller = createAuthRouter(new EmailAuthService()).createCaller(ctx);
 
-    const result = await caller.auth.logout();
+    const result = await caller.logout();
 
     expect(result).toEqual({ success: true });
     expect(clearedCookies).toHaveLength(1);
-    expect(clearedCookies[0]?.name).toBe(COOKIE_NAME);
+    expect(clearedCookies[0]?.name).toBe(EMAIL_SESSION_COOKIE);
     expect(clearedCookies[0]?.options).toMatchObject({
-      maxAge: -1,
+      maxAge: 0,
       secure: true,
       sameSite: "none",
       httpOnly: true,

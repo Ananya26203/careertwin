@@ -12,7 +12,7 @@ import MissionDialog from '@/components/career/MissionDialog';
 
 export default function Dashboard() {
   const [, navigate] = useLocation();
-  const { state, ready, mode, activity, enterDemo } = useCareer();
+  const { state, ready, mode, activity, enterDemo, login } = useCareer();
   const [banner, setBanner] = useState(() => !sessionStorage.getItem('careertwin-demo-entered'));
   const [mission, setMission] = useState(false);
   const [revival, setRevival] = useState(false);
@@ -30,8 +30,8 @@ export default function Dashboard() {
 
   return <>
     {mode === 'demo' && banner && <div className="demo-banner">
-      <span><Sparkles size={15}/><strong>Your future, with a little more clarity.</strong><span> Explore a live student workspace.</span></span>
-      <div><button onClick={() => { enterDemo(); setBanner(false); sessionStorage.setItem('careertwin-demo-entered', 'true'); }}>Try CareerTwin Demo <ArrowRight size={14}/></button></div>
+      <span><Sparkles size={15}/><strong>You’re exploring a sample Twin.</strong><span> Create an account for your own saved progress and live AI.</span></span>
+      <div><button onClick={() => { enterDemo(); setBanner(false); sessionStorage.setItem('careertwin-demo-entered', 'true'); }}>Keep exploring <ArrowRight size={14}/></button><button className="banner-account" onClick={login}>Create my account <ArrowRight size={14}/></button></div>
     </div>}
 
     <div className="dashboard-greeting">

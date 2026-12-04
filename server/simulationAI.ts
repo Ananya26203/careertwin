@@ -11,7 +11,7 @@ import {
 import { invokeLLM } from "./_core/llm";
 
 const MODEL = "gemini-3.5-flash-lite";
-const REQUEST_TIMEOUT_MS = 18_000;
+const REQUEST_TIMEOUT_MS = 16_000;
 const MAX_DECISION_TOKENS = 650;
 const MAX_MISSION_TOKENS = 240;
 const SKILL_KEYS: ImpactSkill[] = [
@@ -60,16 +60,6 @@ type StageWithRationales = SimulationStage & {
   rationales?: string[];
   optionRationales?: string[];
 };
-
-function withDeadline<T>(operation: Promise<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error("Simulation feedback request timed out")),
-      REQUEST_TIMEOUT_MS
-    );
-    operation.then(resolve, reject).finally(() => clearTimeout(timer));
-  });
-}
 
 function contentText(content: unknown): string | null {
   if (typeof content === "string") return content;
@@ -249,10 +239,11 @@ export async function analyzeDecision(
   ].join("\n\n");
 
   try {
-    const result = await withDeadline(
-      invokeLLM({
+    const result = await invokeLLM({
         model: MODEL,
         max_tokens: MAX_DECISION_TOKENS,
+        timeoutMs: REQUEST_TIMEOUT_MS,
+        maxRetries: 1,
         messages: [
           {
             role: "system",
@@ -269,8 +260,7 @@ export async function analyzeDecision(
             schema: decisionSchema,
           },
         },
-      })
-    );
+      });
     const analysis = validateDecision(
       parseJsonObject(contentText(result.choices?.[0]?.message?.content))
     );
@@ -304,10 +294,11 @@ export async function reviewMission(answer: string): Promise<{
   ].join("\n\n");
 
   try {
-    const result = await withDeadline(
-      invokeLLM({
+    const result = await invokeLLM({
         model: MODEL,
         max_tokens: MAX_MISSION_TOKENS,
+        timeoutMs: REQUEST_TIMEOUT_MS,
+        maxRetries: 1,
         messages: [
           {
             role: "system",
@@ -324,8 +315,7 @@ export async function reviewMission(answer: string): Promise<{
             schema: missionSchema,
           },
         },
-      })
-    );
+      });
     const feedback = validateMission(
       parseJsonObject(contentText(result.choices?.[0]?.message?.content))
     );

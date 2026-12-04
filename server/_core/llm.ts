@@ -69,6 +69,10 @@ export type InvokeParams = {
   model?: string;
   thinking?: Record<string, unknown>;
   reasoning?: Record<string, unknown>;
+  /** Total upstream request budget, including retries and backoff. */
+  timeoutMs?: number;
+  /** Maximum transient retries; capped at one to keep paid work bounded. */
+  maxRetries?: number;
 };
 
 export type ToolCall = {
@@ -269,8 +273,9 @@ const normalizeResponseFormat = ({
   };
 };
 
-const RETRY_MAX_RETRIES = 4;
-const RETRY_BASE_DELAY_MS = 500;
+const DEFAULT_TIMEOUT_MS = 16_000;
+const MAX_RETRIES = 1;
+const RETRY_BASE_DELAY_MS = 300;
 const RETRY_MAX_DELAY_MS = 30_000;
 
 type FetchInit = NonNullable<Parameters<typeof fetch>[1]>;
@@ -286,58 +291,86 @@ const parseRetryAfter = (value: string | null): number | undefined => {
   return Number.isNaN(at) ? undefined : Math.max(0, at - Date.now());
 };
 
-// Equal-jitter exponential backoff. The cap/2 floor guarantees a minimum
-// delay so a misbehaving caller loop slows down instead of hammering the
-// upstream while it keeps returning errors.
 const computeBackoffDelay = (
   attempt: number,
   retryAfterMs?: number
 ): number => {
   const cap = Math.min(RETRY_BASE_DELAY_MS * 2 ** attempt, RETRY_MAX_DELAY_MS);
-  const jittered = cap / 2 + Math.random() * (cap / 2);
+  const jittered = Math.random() * cap;
   return Math.min(Math.max(jittered, retryAfterMs ?? 0), RETRY_MAX_DELAY_MS);
 };
 
-// Retries non-2xx responses and network errors with exponential backoff, then
-// returns the final Response so callers keep their existing error handling.
+function timeoutError() {
+  return new Error("LLM request timed out before a usable response was received");
+}
+
+function isTransientStatus(status: number) {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+async function waitWithinDeadline(delayMs: number, deadline: number) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw timeoutError();
+  if (delayMs >= remaining) {
+    await sleep(remaining);
+    throw timeoutError();
+  }
+  if (delayMs > 0) await sleep(delayMs);
+  if (Date.now() >= deadline) throw timeoutError();
+}
+
+// Every attempt receives a real AbortSignal. The total deadline includes body
+// transfer and retry delays; expired requests are never launched in background.
 const fetchWithBackoff = async (
   url: string,
-  init: FetchInit
+  init: FetchInit,
+  options: { timeoutMs?: number; maxRetries?: number } = {}
 ): Promise<Response> => {
+  const timeoutMs = Number.isFinite(options.timeoutMs) && (options.timeoutMs ?? 0) > 0
+    ? Math.min(options.timeoutMs as number, 18_000)
+    : DEFAULT_TIMEOUT_MS;
+  const maxRetries = Number.isInteger(options.maxRetries)
+    ? Math.max(0, Math.min(options.maxRetries as number, MAX_RETRIES))
+    : MAX_RETRIES;
+  const deadline = Date.now() + timeoutMs;
   let lastError: unknown;
 
-  for (let attempt = 0; attempt <= RETRY_MAX_RETRIES; attempt++) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw timeoutError();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), remaining);
+    let response: Response | undefined;
+    let body = "";
     try {
-      const response = await fetch(url, init);
-      if (response.ok || attempt === RETRY_MAX_RETRIES) {
-        return response;
-      }
-
-      const retryAfterMs = parseRetryAfter(
-        response.headers.get("retry-after")
-      );
-      try {
-        await response.body?.cancel();
-      } catch {
-        // Body already settled; nothing to clean up.
-      }
-      console.warn(
-        `LLM request retry ${attempt + 1}/${RETRY_MAX_RETRIES} after status ${response.status}`
-      );
-      await sleep(computeBackoffDelay(attempt, retryAfterMs));
+      response = await fetch(url, { ...init, signal: controller.signal });
+      body = await response.text();
     } catch (error) {
       lastError = error;
-      if (attempt === RETRY_MAX_RETRIES) throw error;
-      console.warn(
-        `LLM request retry ${attempt + 1}/${RETRY_MAX_RETRIES} after network error`
-      );
-      await sleep(computeBackoffDelay(attempt));
+      clearTimeout(timer);
+      if (Date.now() >= deadline || controller.signal.aborted) throw timeoutError();
+      if (attempt >= maxRetries) throw error;
+      await waitWithinDeadline(computeBackoffDelay(attempt), deadline);
+      continue;
+    } finally {
+      clearTimeout(timer);
     }
+
+    if (Date.now() >= deadline) throw timeoutError();
+    if (response.ok) {
+      return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+    }
+
+    const responseError = new Error(`LLM invoke failed: ${response.status} ${response.statusText} – ${body}`);
+    if (!isTransientStatus(response.status) || attempt >= maxRetries) throw responseError;
+    lastError = responseError;
+    const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
+    await waitWithinDeadline(computeBackoffDelay(attempt, retryAfterMs), deadline);
   }
 
   throw lastError instanceof Error
     ? lastError
-    : new Error("LLM request failed after exhausting retries");
+    : new Error("LLM request failed after exhausting transient retries");
 };
 
 export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
@@ -357,6 +390,8 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
     reasoning,
     maxTokens,
     max_tokens,
+    timeoutMs,
+    maxRetries,
   } = params;
 
   const payload: Record<string, unknown> = {
@@ -409,16 +444,46 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
       authorization: `Bearer ${ENV.forgeApiKey}`,
     },
     body: JSON.stringify(payload),
-  });
+  }, { timeoutMs, maxRetries });
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(
-      `LLM invoke failed: ${response.status} ${response.statusText} – ${errorText}`
-    );
+  let raw: unknown;
+  try {
+    raw = await response.json();
+  } catch {
+    throw new Error("LLM invoke returned an invalid JSON response");
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("LLM invoke returned an invalid response object");
+  }
+  const responseObject = raw as Record<string, unknown>;
+  if (responseObject.error) {
+    const upstreamError = responseObject.error;
+    const message = upstreamError && typeof upstreamError === "object" && "message" in upstreamError && typeof upstreamError.message === "string"
+      ? upstreamError.message
+      : typeof upstreamError === "string" ? upstreamError : JSON.stringify(upstreamError);
+    throw new Error(`LLM invoke failed: ${message || "upstream returned an error"}`);
   }
 
-  return (await response.json()) as InvokeResult;
+  const choices = responseObject.choices;
+  if (!Array.isArray(choices) || choices.length === 0) {
+    throw new Error("LLM invoke returned no completion choices");
+  }
+  const firstChoice = choices[0];
+  const message = firstChoice && typeof firstChoice === "object"
+    ? (firstChoice as Record<string, unknown>).message
+    : undefined;
+  const content = message && typeof message === "object"
+    ? (message as Record<string, unknown>).content
+    : undefined;
+  const hasText = typeof content === "string"
+    ? content.trim().length > 0
+    : Array.isArray(content) && content.some(part =>
+      !!part && typeof part === "object" && (part as Record<string, unknown>).type === "text" &&
+      typeof (part as Record<string, unknown>).text === "string" && ((part as Record<string, unknown>).text as string).trim().length > 0
+    );
+  if (!hasText) throw new Error("LLM invoke returned no usable completion text");
+
+  return raw as InvokeResult;
 }
 
 export type ModelInfo = {
@@ -449,5 +514,20 @@ export async function listLLMModels(): Promise<ModelsResponse> {
     );
   }
 
-  return (await response.json()) as ModelsResponse;
+  const raw: unknown = await response.json();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("List LLM models returned an invalid response object");
+  }
+  const responseObject = raw as Record<string, unknown>;
+  if (responseObject.error) {
+    const upstreamError = responseObject.error;
+    const message = upstreamError && typeof upstreamError === "object" && "message" in upstreamError && typeof upstreamError.message === "string"
+      ? upstreamError.message
+      : typeof upstreamError === "string" ? upstreamError : JSON.stringify(upstreamError);
+    throw new Error(`List LLM models failed: ${message || "upstream returned an error"}`);
+  }
+  if (!Array.isArray(responseObject.data)) {
+    throw new Error("List LLM models returned no model catalog");
+  }
+  return raw as ModelsResponse;
 }

@@ -7,6 +7,7 @@ import { listLLMModels } from "./_core/llm";
 import { generateImage } from "./_core/imageGeneration";
 import { storageGetSignedUrl, storagePutPrivate, storagePutPublic } from "./storage";
 import { COOKIE_NAME } from "../shared/const";
+import { EMAIL_SESSION_COOKIE } from "./_core/emailAuth";
 
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 describe("current platform integration", () => {
@@ -68,8 +69,11 @@ describe("current platform integration", () => {
     await storageGetSignedUrl(priv.key, 86400);
     expect(new URL(String(request.mock.calls[6][0])).searchParams.get("expires")).toBe("3600");
   });
-  it("uses a distinct secure app cookie behind the HTTPS Preview proxy", () => {
-    expect(COOKIE_NAME).not.toBe("app_session_id");
+  it("uses a distinct secure email-auth cookie behind the HTTPS Preview proxy", () => {
+    expect(EMAIL_SESSION_COOKIE).toBe("careertwin_session");
+    expect(EMAIL_SESSION_COOKIE).not.toBe("app_session_id");
+    expect(EMAIL_SESSION_COOKIE).not.toBe("webdev_app_session");
+    expect(EMAIL_SESSION_COOKIE).not.toBe(COOKIE_NAME);
     expect(getSessionCookieOptions({ protocol: "http", headers: {} } as never)).toMatchObject({ secure: true, httpOnly: true, sameSite: "none" });
   });
   it("binds signed app sessions to this project and accepts an empty display name", async () => {

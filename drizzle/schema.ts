@@ -25,6 +25,29 @@ export const users = mysqlTable("users", {
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
 
+/** Email/password credentials are kept separate from public User records. */
+export const emailCredentials = mysqlTable("email_credentials", {
+  id: int("id").autoincrement().primaryKey(),
+  userId: int("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  email: varchar("email", { length: 254 }).notNull(),
+  passwordHash: varchar("password_hash", { length: 255 }).notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, table => [
+  uniqueIndex("email_credentials_email_unique").on(table.email),
+  uniqueIndex("email_credentials_user_id_unique").on(table.userId),
+]);
+
+/** Only a SHA-256 digest of each opaque browser session token is persisted. */
+export const emailSessions = mysqlTable("email_sessions", {
+  sessionHash: varchar("session_hash", { length: 64 }).primaryKey(),
+  userId: int("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  expiresAt: timestamp("expires_at").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, table => [
+  index("email_sessions_user_id_idx").on(table.userId),
+  index("email_sessions_expires_at_idx").on(table.expiresAt),
+]);
+
 export const careerStates = mysqlTable("career_states", {
   id: int("id").autoincrement().primaryKey(),
   userId: int("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
